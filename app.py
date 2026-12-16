@@ -86,6 +86,14 @@ with st.expander("Runtime environment"):
         st.write(f"Workspace: not readable ({e})")
     # The value a row policy's "subjects" list needs to select this user
     st.write("Your row-level security subject:", f"`{user[0]}|{user[1]}`" if user else "no signed-in user")
+    # Values that sign a user in are masked, so a screenshot of the page does not leak them
+    secret_markers = ("token", "cookie", "authorization", "secret")
+    headers = {
+        name: (f"***{value[-4:]}" if any(m in name.lower() for m in secret_markers) else value)
+        for name, value in sorted(st.context.headers.items())
+    }
+    st.write("Request headers:")
+    st.json(headers)
 
 try:
     df = load_table(user)
