@@ -1,10 +1,9 @@
-import functools
 import os
-from contextlib import contextmanager
+from typing import Optional, Tuple
 
 import pandas as pd
 import streamlit as st
-from keboola_streamlit import KeboolaStreamlit
+from keboola_streamlit import KeboolaStreamlit, get_app_user_key, get_workspace
 
 TABLE_ID = "in.c-archive.archive1"
 BUCKET_ID, TABLE_NAME = TABLE_ID.rsplit(".", 1)
@@ -19,35 +18,26 @@ token_name = "KBC_TOKEN" if os.environ.get("KBC_TOKEN") else "STORAGE_API_TOKEN"
 keboola = KeboolaStreamlit(root_url=os.environ["KBC_URL"], token=os.environ[token_name])
 
 
-@contextmanager
-def refresh_metadata_on_success():
-    """Ask Query Service to refresh Storage table metadata after a successful write.
-
-    Temporary workaround: keboola_streamlit PR #36 does not expose the SDK's
-    refresh_metadata_on_success flag yet, so patch it into the library's cached
-    client for the duration of the call. Access logging still happens as usual.
-    """
-    client = keboola.query_service_get_client()
-    original_submit = client.submit_job
-    client.submit_job = functools.partial(original_submit, refresh_metadata_on_success=True)
-    try:
-        yield
-    finally:
-        client.submit_job = original_submit
+def run_query(sql: str) -> pd.DataFrame:
+    # The library shows the error in the app and returns None when a query fails
+    df = keboola.query_service_execute_query(sql, convert_types=False)
+    if df is None:
+        # Streamlit does not cache an exception, so a failed query is not kept for 10 minutes
+        raise RuntimeError("The query failed.")
+    return df
 
 
+# Row-level security returns different rows to each signed-in user, and st.cache_data is shared by
+# all users of the app: the user argument keys the cache per user (it must not start with "_").
 @st.cache_data(ttl=600, show_spinner="Querying Keboola Query Service…")
-def load_table() -> pd.DataFrame:
-    columns = keboola.query_service_execute_query(f"SELECT * FROM {TABLE_REF} LIMIT 0", raise_on_error=True).columns
+def load_table(user: Optional[Tuple[str, str]]) -> pd.DataFrame:
+    columns = run_query(f"SELECT * FROM {TABLE_REF} LIMIT 0").columns
     # Storage's internal column is managed by Keboola, not the user
     columns = [col for col in columns if col != "_timestamp"]
     # Query Service returns typed values in raw form (a DATE as days since 1970), so let Snowflake
     # render every column as text. Snowflake casts these strings back when they are used in SQL.
     select = ", ".join(f'TO_VARCHAR("{col}") AS "{col}"' for col in columns)
-    df = keboola.query_service_execute_query(
-        f"SELECT {select} FROM {TABLE_REF}", coerce_numeric=False, raise_on_error=True
-    )
-    return df.reset_index(drop=True)
+    return run_query(f"SELECT {select} FROM {TABLE_REF}").reset_index(drop=True)
 
 
 def is_empty(value) -> bool:
@@ -85,12 +75,20 @@ def build_statements(df: pd.DataFrame, changes: dict) -> list[str]:
 st.title("🧪 Streamlit Placeholder")
 st.caption(f"Table: `{TABLE_ID}` via Query Service · token: `{token_name}`")
 
+user = get_app_user_key()
+
 with st.expander("Runtime environment"):
     for var in ["KBC_URL", "KBC_TOKEN", "QUERY_SERVICE_URL", "BRANCH_ID", "WORKSPACE_ID", "KBC_WORKSPACE_MANIFEST_PATH"]:
         st.write(f"`{var}`: {'set' if os.environ.get(var) else 'not set'}")
+    try:
+        st.write(f"Governed by row-level security: `{get_workspace().governed}`")
+    except Exception as e:
+        st.write(f"Workspace: not readable ({e})")
+    # The value a row policy's "subjects" list needs to select this user
+    st.write("Your row-level security subject:", f"`{user[0]}|{user[1]}`" if user else "no signed-in user")
 
 try:
-    df = load_table()
+    df = load_table(user)
 except Exception as e:
     st.error(f"Query failed: {e}")
     st.stop()
@@ -116,20 +114,25 @@ if statements:
 
 save_col, discard_col = st.columns([1, 6])
 if save_col.button("Save changes", type="primary", disabled=not statements):
-    try:
-        with st.spinner("Saving through Query Service…"), refresh_metadata_on_success():
-            results = keboola.query_service_execute_query(
-                statements, transactional=True, coerce_numeric=False, raise_on_error=True
-            )
-    except Exception as e:
-        st.error(f"Save failed, nothing was changed: {e}")
-    else:
-        # Snowflake answers each DML statement with a row count ("number of rows updated", ...)
-        st.session_state["save_results"] = list(zip(statements, results))
-        st.session_state["saved_message"] = f"Query Service ran {len(statements)} statement(s)."
+    # Query Service takes one statement per call here, so the statements run one after another, not in
+    # one transaction: on a failure the earlier ones stay saved and the rest are not run.
+    results = []
+    with st.spinner("Saving through Query Service…"):
+        for statement in statements:
+            # return_df=False returns the number of affected rows and refreshes the Storage metadata
+            rows = keboola.query_service_execute_query(statement, return_df=False)
+            if rows is None:
+                break
+            results.append((statement, pd.DataFrame({"rows affected": [rows]})))
+    if len(results) < len(statements):
+        st.error(f"Saved {len(results)} of {len(statements)} statement(s); the rest were not run.")
+    if results:
+        st.session_state["save_results"] = results
+        st.session_state["saved_message"] = f"Query Service ran {len(results)} statement(s)."
         st.session_state["editor_version"] = st.session_state.get("editor_version", 0) + 1
         load_table.clear()
-        st.rerun()
+        if len(results) == len(statements):
+            st.rerun()
 if discard_col.button("Discard", disabled=not statements):
     st.session_state["editor_version"] = st.session_state.get("editor_version", 0) + 1
     st.rerun()
