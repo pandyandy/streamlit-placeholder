@@ -1,9 +1,0 @@
-[project]
-name = "streamlit-placeholder"
-version = "0.1.0"
-description = "Placeholder Streamlit app for testing"
-requires-python = ">=3.11"
-dependencies = [
-    "streamlit",
-    "keboola-streamlit[query-service] @ git+https://github.com/keboola/keboola_streamlit@v0.5.0",
-]
